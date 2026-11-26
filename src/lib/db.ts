@@ -4,7 +4,7 @@ import path from "node:path";
 import { Pool } from "pg";
 import { PGlite } from "@electric-sql/pglite";
 import { SCHEMA_SQL } from "./schema";
-import { ensureDefaults, seedDemoData } from "./seed";
+import { ensureDefaults, seedDemoData, seedDemoEmails } from "./seed";
 
 /**
  * Database access.
@@ -49,6 +49,7 @@ async function init(): Promise<Db> {
   await ensureDefaults(db);
   const [{ n }] = await db.query<{ n: number }>("select count(*)::int as n from contacts");
   if (n === 0 && process.env.SEED_DEMO !== "false") await seedDemoData(db);
+  if (process.env.SEED_DEMO !== "false") await seedDemoEmails(db);
   return db;
 }
 

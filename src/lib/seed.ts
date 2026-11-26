@@ -96,6 +96,56 @@ async function ensureStarterAutomations(db: Db) {
   }
 }
 
+/**
+ * Demo email history so the Email and Sequences pages show real-looking numbers.
+ * Runs only when demo data is on, nothing has been sent yet, and only touches
+ * the demo contacts (@example.com), so real contacts are never affected.
+ */
+export async function seedDemoEmails(db: Db) {
+  const [{ n }] = await db.query<{ n: number }>("select ((select count(*) from broadcasts) + (select count(*) from email_sends))::int as n");
+  if (n > 0) return;
+  const [{ demo }] = await db.query<{ demo: number }>("select count(*)::int as demo from contacts where email like '%@example.com'");
+  if (demo === 0) return;
+
+  const broadcasts = [
+    { subject: "New spots for January coaching", daysAgo: 3, seed: 13, body: "Hi {{first_name}},\n\nI'm opening **3 spots** for 1:1 coaching in January.\n\n[Grab a discovery call](https://cal.com/example/discovery) before they go." },
+    { subject: "5 mistakes people make when changing careers", daysAgo: 9, seed: 29, body: "Hi {{first_name}},\n\nMistake #1: browsing job listings before knowing what fits you.\n\n[Read the full list](https://example.com/mistakes)." },
+  ];
+  for (const b of broadcasts) {
+    const [row] = await db.query<{ id: number }>(
+      "insert into broadcasts (subject, body, status, created_at, sent_at) values ($1,$2,'sent', now() - make_interval(days => $3::int), now() - make_interval(days => $3::int)) returning id",
+      [b.subject, b.body, b.daysAgo],
+    );
+    await db.query(
+      `insert into email_sends (contact_id, broadcast_id, subject, body, html, status, provider, created_at, sent_at, opened_at, clicked_at)
+       select c.id, $1::int, $2::text, $3::text, '<p>' || $2::text || '</p>', 'sent', 'demo',
+              now() - make_interval(days => $4::int), now() - make_interval(days => $4::int),
+              case when (c.id * 7 + $5::int) % 100 < 46 then now() - make_interval(days => $4::int) + interval '2 hours' end,
+              case when (c.id * 7 + $5::int) % 100 < 46 and (c.id * 11 + $5::int) % 100 < 28 then now() - make_interval(days => $4::int) + interval '3 hours' end
+         from contacts c where c.email_status = 'subscribed' and c.email like '%@example.com'`,
+      [row.id, b.subject, b.body, b.daysAgo, b.seed],
+    );
+    await db.query("update broadcasts set recipients = (select count(*) from email_sends where broadcast_id = $1) where id = $1", [row.id]);
+  }
+
+  // First welcome email of the starter sequence, for demo contacts tagged lead-magnet.
+  const [step] = await db.query<{ id: number; subject: string; body: string }>(
+    "select id, subject, body from sequence_steps order by sequence_id, position limit 1",
+  );
+  if (step) {
+    await db.query(
+      `insert into email_sends (contact_id, step_id, subject, body, html, status, provider, created_at, sent_at, opened_at)
+       select c.id, $1::int, $2::text, $3::text, '<p>' || $2::text || '</p>', 'sent', 'demo',
+              c.created_at, c.created_at,
+              case when c.id % 2 = 0 then c.created_at + interval '1 hour' end
+         from contacts c
+        where c.email_status = 'subscribed' and c.email like '%@example.com'
+          and exists (select 1 from contact_tags ct join tags t on t.id = ct.tag_id where ct.contact_id = c.id and t.name = 'lead-magnet')`,
+      [step.id, step.subject, step.body],
+    );
+  }
+}
+
 export const DEFAULT_STAGES = [
   { name: "Lead", won: false },
   { name: "Discovery call", won: false },
