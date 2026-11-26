@@ -40,3 +40,8 @@ body {
 @utility input { @apply w-full rounded-lg border border-line bg-white px-3 py-2 text-sm outline-none focus:border-brand focus:ring-2 focus:ring-brand/20; }
 @utility label { @apply mb-1 block text-xs font-medium text-muted; }
 @utility chip { @apply inline-flex items-center gap-1 rounded-full bg-brand-soft px-2 py-0.5 text-xs text-brand; }
+
+/* Flow canvas: connection dots get a generous invisible hit area, so they're
+   easy to grab even when the canvas is zoomed out. */
+.react-flow__handle::after { content: ""; position: absolute; inset: -10px; border-radius: 9999px; }
+.react-flow__handle:hover { background: var(--brand) !important; }

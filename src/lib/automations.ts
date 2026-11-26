@@ -5,17 +5,22 @@ import { addTag, moveContactToStage, removeTag } from "./contacts";
 import { appUrl, enrollInSequence, getSettings } from "./email-engine";
 import { sendEmail } from "./email";
 import { merge } from "./email-render";
-import { TRIGGERS, type Action, type Condition, type Trigger } from "./automation-types";
+import { TRIGGERS, linearToFlow, nextNodes, type Action, type Condition, type Flow, type Trigger } from "./automation-types";
 
 /**
  * Automation engine. logEvent() calls runTriggers() for every contact event;
- * matching active automations start a run that executes actions in order.
- * A "wait" action parks the run; the background worker resumes it when due.
+ * each matching active automation starts a run that walks its flow from the
+ * trigger: an "If" step follows its Yes or No connection, every other step
+ * follows all of its outgoing connections. A Wait parks that path; the
+ * background worker resumes it when due.
  */
 
-type AutomationRow = { id: number; name: string; trigger: Trigger; conditions: Condition[]; actions: Action[]; run_once: boolean };
+type AutomationRow = { id: number; name: string; trigger: Trigger; run_once: boolean };
 type Contact = { id: number; email: string; first_name: string; last_name: string; lifecycle: string; email_status: string; tags: string[] };
-type LogEntry = { step: number; action: string; ok: boolean; note: string; at: string };
+/** One line per step a contact passed through. `node` lets the canvas count and highlight it. */
+type LogEntry = { node: string; kind: "trigger" | "condition" | "action" | "missing"; action: string; ok: boolean; note: string; at: string };
+
+const MAX_STEPS_PER_PASS = 200;
 
 const EVENT_TO_TRIGGER = Object.fromEntries(Object.entries(TRIGGERS).map(([k, v]) => [v.event, k])) as Record<string, Trigger["type"]>;
 
@@ -62,31 +67,38 @@ export async function runTriggers(db: Db, contactId: number, eventType: string, 
   const triggerType = EVENT_TO_TRIGGER[eventType];
   if (!triggerType) return;
   const autos = await db.query<AutomationRow>(
-    "select id, name, trigger, conditions, actions, run_once from automations where active and trigger->>'type' = $1 order by id",
+    "select id, name, trigger, run_once from automations where active and trigger->>'type' = $1 order by id",
     [triggerType],
   );
-  const candidates = autos.filter((a) => matches(a.trigger, payload));
-  if (!candidates.length) return;
-  const contact = await loadContact(db, contactId);
-  if (!contact) return;
-  for (const a of candidates) {
-    if (!passes(a.conditions, contact)) continue;
+  for (const a of autos.filter((x) => matches(x.trigger, payload))) {
     if (a.run_once) {
-      const [prior] = await db.query("select 1 from automation_runs where automation_id = $1 and contact_id = $2 limit 1", [a.id, contactId]);
+      // "Skipped" runs (stopped at an If before any action) don't count, so the
+      // contact still gets the flow once they qualify.
+      const [prior] = await db.query(
+        "select 1 from automation_runs where automation_id = $1 and contact_id = $2 and parent_run_id is null and status <> 'skipped' limit 1",
+        [a.id, contactId],
+      );
       if (prior) continue;
     }
     const [run] = await db.query<{ id: number }>(
-      "insert into automation_runs (automation_id, contact_id) values ($1, $2) returning id",
-      [a.id, contactId],
+      "insert into automation_runs (automation_id, contact_id, cursor) values ($1, $2, $3::jsonb) returning id",
+      [a.id, contactId, JSON.stringify(["@trigger"])],
     );
     await executeRun(db, run.id, currentDepth() + 1);
   }
 }
 
-/** Runs actions from the run's current step until it finishes, fails or hits a wait. */
+type RunRow = {
+  id: number; step_index: number; cursor: string[] | null; parent_run_id: number | null; contact_id: number; automation_id: number;
+  name: string; active: boolean; graph: Flow | null; trigger: Trigger; conditions: Condition[]; actions: Action[]; acted: boolean;
+};
+
+/** Walks the flow from the run's cursor until every path finishes, fails or reaches a Wait. */
 async function executeRun(db: Db, runId: number, depth: number) {
-  const [run] = await db.query<{ id: number; step_index: number; contact_id: number; automation_id: number; name: string; active: boolean; actions: Action[] }>(
-    `select r.id, r.step_index, r.contact_id, r.automation_id, a.name, a.active, a.actions
+  const [run] = await db.query<RunRow>(
+    `select r.id, r.step_index, r.cursor, r.parent_run_id, r.contact_id, r.automation_id,
+            a.name, a.active, a.graph, a.trigger, a.conditions, a.actions,
+            r.log @> '[{"kind":"action"}]'::jsonb as acted
        from automation_runs r join automations a on a.id = r.automation_id where r.id = $1`,
     [runId],
   );
@@ -96,33 +108,79 @@ async function executeRun(db: Db, runId: number, depth: number) {
     await db.query("update automation_runs set status = 'stopped', next_run_at = null, updated_at = now() where id = $1", [runId]);
     return;
   }
-  const append = (e: LogEntry) => db.query("update automation_runs set log = log || $2::jsonb, updated_at = now() where id = $1", [runId, JSON.stringify([e])]);
+  const flow = run.graph ?? linearToFlow(run.trigger, run.conditions, run.actions);
+  const byId = new Map(flow.nodes.map((n) => [n.id, n]));
+  const triggerId = flow.nodes.find((n) => n.kind === "trigger")?.id ?? "t";
+  const now = () => new Date().toISOString();
+  const append = (e: Omit<LogEntry, "at">) =>
+    db.query("update automation_runs set log = log || $2::jsonb, updated_at = now() where id = $1", [runId, JSON.stringify([{ ...e, at: now() }])]);
 
-  if (run.step_index === 0) await logEvent(db, run.contact_id, "automation.started", { automation: run.name, automation_id: run.automation_id });
+  // Runs from before the canvas have no cursor: resume at their old step number (node "a<step>").
+  const queue = (run.cursor ?? [run.step_index > 0 ? `a${run.step_index}` : "@trigger"]).map((id) => (id === "@trigger" ? triggerId : id));
+  let acted = run.acted;
+  let steps = 0;
 
-  for (let i = run.step_index; i < run.actions.length; i++) {
-    const action = run.actions[i];
-    if (action.type === "wait") {
-      await append({ step: i, action: "wait", ok: true, note: `waiting ${action.hours}h`, at: new Date().toISOString() });
-      await db.query(
-        "update automation_runs set status = 'waiting', step_index = $2, next_run_at = now() + make_interval(secs => $3::float8 * 3600) where id = $1",
-        [runId, i + 1, action.hours],
-      );
-      return;
+  while (queue.length) {
+    if (++steps > MAX_STEPS_PER_PASS) break;
+    const id = queue.shift()!;
+    const node = byId.get(id);
+    if (!node) {
+      await append({ node: id, kind: "missing", action: "missing", ok: false, note: "this step was removed from the flow" });
+      continue;
+    }
+    if (node.kind === "trigger") {
+      await append({ node: id, kind: "trigger", action: node.data.type, ok: true, note: "started" });
+      queue.push(...nextNodes(flow, id, "out"));
+      continue;
     }
     const contact = await loadContact(db, run.contact_id);
-    if (!contact) return; // contact deleted; run row is cascaded away
+    if (!contact) return; // contact deleted; the run row is cascaded away
+
+    if (node.kind === "condition") {
+      const yes = passes([node.data], contact);
+      await append({ node: id, kind: "condition", action: node.data.type, ok: true, note: yes ? "yes" : "no" });
+      queue.push(...nextNodes(flow, id, yes ? "yes" : "no"));
+      continue;
+    }
+
+    const action = node.data;
+    if (!acted && !run.parent_run_id) {
+      await logEvent(db, run.contact_id, "automation.started", { automation: run.name, automation_id: run.automation_id });
+    }
+    acted = true;
+    if (action.type === "wait") {
+      await append({ node: id, kind: "action", action: "wait", ok: true, note: `waiting ${action.hours}h` });
+      const after = nextNodes(flow, id, "out");
+      const due = "now() + make_interval(secs => $2::float8 * 3600)";
+      if (!queue.length) {
+        await db.query(`update automation_runs set status = 'waiting', cursor = $3::jsonb, next_run_at = ${due}, updated_at = now() where id = $1`, [runId, action.hours, JSON.stringify(after)]);
+        return;
+      }
+      if (after.length) {
+        // Other branches carry on now; this one resumes later as its own run.
+        await db.query(
+          `insert into automation_runs (automation_id, contact_id, status, cursor, next_run_at, parent_run_id)
+           values ($3, $4, 'waiting', $5::jsonb, ${due}, $1)`,
+          [runId, action.hours, run.automation_id, run.contact_id, JSON.stringify(after)],
+        );
+      }
+      continue;
+    }
     try {
       const note = await withDepth(depth, () => perform(db, action, contact, run.name, run.automation_id));
-      await append({ step: i, action: action.type, ok: true, note, at: new Date().toISOString() });
+      await append({ node: id, kind: "action", action: action.type, ok: true, note });
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
-      await append({ step: i, action: action.type, ok: false, note: msg, at: new Date().toISOString() });
-      await db.query("update automation_runs set status = 'failed', error = $2, step_index = $3 where id = $1", [runId, msg, i]);
+      await append({ node: id, kind: "action", action: action.type, ok: false, note: msg });
+      await db.query("update automation_runs set status = 'failed', error = $2, cursor = $3::jsonb, next_run_at = null, updated_at = now() where id = $1", [runId, msg, JSON.stringify([id])]);
       return;
     }
+    queue.push(...nextNodes(flow, id, "out"));
   }
-  await db.query("update automation_runs set status = 'completed', step_index = $2, next_run_at = null, updated_at = now() where id = $1", [runId, run.actions.length]);
+  await db.query(
+    "update automation_runs set status = $2, cursor = null, next_run_at = null, updated_at = now() where id = $1",
+    [runId, acted || run.parent_run_id ? "completed" : "skipped"],
+  );
 }
 
 async function perform(db: Db, a: Action, c: Contact, automationName: string, automationId: number): Promise<string> {

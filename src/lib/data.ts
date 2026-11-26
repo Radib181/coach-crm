@@ -1,7 +1,7 @@
 import "server-only";
 import { connection } from "next/server";
 import { getDb } from "./db";
-import type { Action, Condition, Trigger } from "./automation-types";
+import { linearToFlow, type Action, type Condition, type Flow, type Trigger } from "./automation-types";
 
 // Every read awaits connection() so CRM pages always render fresh data at
 // request time instead of being prerendered at build (Next 16 Cache Components).
@@ -280,31 +280,55 @@ export type AutomationListItem = {
 
 export async function listAutomations() {
   const d = await db();
+  // Count each contact's trip once (not the child runs a Wait branch spawns),
+  // and leave out runs that stopped at an If before doing anything.
   return d.query<AutomationListItem>(
     `select a.id, a.name, a.active, a.trigger, a.actions,
-            count(r.id)::int as runs,
+            count(r.id) filter (where r.status <> 'skipped')::int as runs,
             count(r.id) filter (where r.status = 'waiting')::int as waiting,
             count(r.id) filter (where r.status = 'failed')::int as failed,
-            max(r.created_at) as last_run
-       from automations a left join automation_runs r on r.automation_id = a.id
+            max(r.created_at) filter (where r.status <> 'skipped') as last_run
+       from automations a left join automation_runs r on r.automation_id = a.id and r.parent_run_id is null
       group by a.id order by a.created_at`,
   );
 }
 
-export type RunLog = { step: number; action: string; ok: boolean; note: string; at: string };
+export type RunLog = { node?: string; kind?: string; step?: number; action: string; ok: boolean; note: string; at: string };
+export type FlowRun = { id: number; contact_id: number; name: string; email: string; status: string; next_run_at: string | null; log: RunLog[]; error: string | null; created_at: string };
+/** Per step, last 30 days: how many contacts reached it (and for an If, how many went each way). */
+export type NodeStats = Record<string, { n: number; yes: number; no: number; failed: number }>;
 
 export async function getAutomation(id: number) {
   const d = await db();
-  const [auto] = await d.query<{ id: number; name: string; active: boolean; run_once: boolean; trigger: Trigger; conditions: Condition[]; actions: Action[] }>(
-    "select id, name, active, run_once, trigger, conditions, actions from automations where id = $1",
+  const [auto] = await d.query<{ id: number; name: string; active: boolean; run_once: boolean; graph: Flow | null; trigger: Trigger; conditions: Condition[]; actions: Action[] }>(
+    "select id, name, active, run_once, graph, trigger, conditions, actions from automations where id = $1",
     [id],
   );
   if (!auto) return null;
-  const runs = await d.query<{ id: number; contact_id: number; name: string; email: string; status: string; next_run_at: string | null; log: RunLog[]; error: string | null; created_at: string }>(
-    `select r.id, r.contact_id, trim(c.first_name || ' ' || c.last_name) as name, c.email, r.status, r.next_run_at, r.log, r.error, r.created_at
-       from automation_runs r join contacts c on c.id = r.contact_id where r.automation_id = $1 order by r.created_at desc, r.id desc limit 50`,
+  // A Wait on one branch continues as a child run; fold its steps into the contact's trip.
+  const runs = await d.query<FlowRun>(
+    `select r.id, r.contact_id, trim(c.first_name || ' ' || c.last_name) as name, c.email,
+            case when exists (select 1 from automation_runs ch where ch.parent_run_id = r.id and ch.status = 'waiting') and r.status = 'completed'
+                 then 'waiting' else r.status end as status,
+            coalesce(r.next_run_at, (select min(ch.next_run_at) from automation_runs ch where ch.parent_run_id = r.id)) as next_run_at,
+            r.log || coalesce((select jsonb_agg(e order by ch.id) from automation_runs ch, jsonb_array_elements(ch.log) e where ch.parent_run_id = r.id), '[]'::jsonb) as log,
+            r.error, r.created_at
+       from automation_runs r join contacts c on c.id = r.contact_id
+      where r.automation_id = $1 and r.parent_run_id is null
+      order by r.created_at desc, r.id desc limit 40`,
     [id],
   );
+  const statRows = await d.query<{ node: string; n: number; yes: number; no: number; failed: number }>(
+    `select coalesce(e->>'node', 'a' || (e->>'step')) as node, count(*)::int as n,
+            count(*) filter (where e->>'note' = 'yes')::int as yes,
+            count(*) filter (where e->>'note' = 'no')::int as no,
+            count(*) filter (where e->>'ok' = 'false')::int as failed
+       from automation_runs r, jsonb_array_elements(r.log) e
+      where r.automation_id = $1 and r.created_at > now() - interval '30 days'
+      group by 1`,
+    [id],
+  );
+  const stats: NodeStats = Object.fromEntries(statRows.map(({ node, ...s }) => [node, s]));
   const [tags, stages, sequences, funnels] = await Promise.all([
     d.query<{ name: string }>("select name from tags order by name"),
     d.query<{ name: string }>("select name from stages order by position"),
@@ -313,7 +337,9 @@ export async function getAutomation(id: number) {
   ]);
   return {
     auto,
+    flow: auto.graph ?? linearToFlow(auto.trigger, auto.conditions, auto.actions),
     runs,
+    stats,
     options: { tags: tags.map((t) => t.name), stages: stages.map((s) => s.name), sequences, funnels },
   };
 }

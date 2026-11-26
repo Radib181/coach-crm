@@ -6,7 +6,7 @@ import { redirect } from "next/navigation";
 import { z } from "zod";
 import { getDb } from "./db";
 import { addTag, logEvent, moveContactToStage, removeTag, upsertContact } from "./contacts";
-import { automationSchema } from "./automation-types";
+import { automationSchema, flowActions } from "./automation-types";
 import { sendEmail } from "./email";
 import {
   createBroadcast,
@@ -360,34 +360,50 @@ export async function enrollExistingAction(sequenceId: number) {
 // ---------- Automations ----------
 
 export async function createAutomationAction() {
+  // Starts as a valid two-step flow (opt-in → notify me) that's switched off.
+  const trigger = { type: "form_submitted", funnel: "" };
+  const action = { type: "notify", message: "{{first_name}} just opted in." };
+  const flow = {
+    nodes: [
+      { id: "t", kind: "trigger", x: 0, y: 0, data: trigger },
+      { id: "n1", kind: "action", x: 320, y: 0, data: action },
+    ],
+    edges: [{ id: "e-t-n1", source: "t", handle: "out", target: "n1" }],
+  };
   const db = await getDb();
   const [a] = await db.query<{ id: number }>(
-    `insert into automations (name, active, trigger, actions)
-     values ('Untitled automation', false, '{"type":"tag_added","tag":""}', '[{"type":"add_tag","tag":""}]') returning id`,
+    `insert into automations (name, active, trigger, actions, graph)
+     values ('Untitled automation', false, $1, $2, $3) returning id`,
+    [JSON.stringify(trigger), JSON.stringify([action]), JSON.stringify(flow)],
   );
   refresh();
   redirect(`/automations/${a.id}`);
 }
 
-/** The builder posts the whole rule as JSON; validate every part before saving. */
-export async function saveAutomationAction(id: number, _: FormState, fd: FormData): Promise<FormState> {
-  let raw: unknown;
+export type FlowSaveState = FormState & { nodeId?: string };
+
+/** The canvas posts the whole flow as JSON; validate every step and connection before saving. */
+export async function saveAutomationAction(id: number, _: FlowSaveState, fd: FormData): Promise<FlowSaveState> {
+  let raw: { flow?: { nodes?: { id?: string }[] } } | undefined;
   try {
     raw = JSON.parse(str(fd, "config"));
   } catch {
-    return { error: "Couldn't read the form — reload and try again" };
+    return { error: "Couldn't read the flow — reload and try again" };
   }
   const parsed = automationSchema.safeParse(raw);
   if (!parsed.success) {
+    // Point the canvas at the step that needs fixing.
     const issue = parsed.error.issues[0];
-    const where = issue.path[0] === "actions" ? ` (action ${Number(issue.path[1]) + 1})` : issue.path[0] === "conditions" ? ` (condition ${Number(issue.path[1]) + 1})` : "";
-    return { error: issue.message + where };
+    const [, where, which] = issue.path;
+    const nodeId = where === "node" ? String(which) : where === "nodes" ? raw?.flow?.nodes?.[Number(which)]?.id : undefined;
+    return { error: issue.message, nodeId };
   }
   const a = parsed.data;
+  const trigger = a.flow.nodes.find((n) => n.kind === "trigger")!.data;
   const db = await getDb();
   await db.query(
-    "update automations set name=$2, active=$3, run_once=$4, trigger=$5, conditions=$6, actions=$7, updated_at=now() where id=$1",
-    [id, a.name, a.active, a.run_once, JSON.stringify(a.trigger), JSON.stringify(a.conditions), JSON.stringify(a.actions)],
+    "update automations set name=$2, active=$3, run_once=$4, trigger=$5, conditions='[]', actions=$6, graph=$7, updated_at=now() where id=$1",
+    [id, a.name, a.active, a.run_once, JSON.stringify(trigger), JSON.stringify(flowActions(a.flow)), JSON.stringify(a.flow)],
   );
   refresh();
   return { ok: true, message: a.active ? "Saved — it's live" : "Saved (off)" };

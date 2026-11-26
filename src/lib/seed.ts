@@ -250,3 +250,77 @@ export async function seedDemoData(db: Db) {
     }
   }
 }
+
+const DEMO_FLOW_NAME = "Funnel opt-in: qualify and follow up";
+
+/**
+ * A branching demo flow for the canvas, plus the paths the demo funnel
+ * contacts took through it, so its step counts aren't empty on day one.
+ * Added once (by name) and only alongside the demo contacts.
+ */
+export async function seedDemoFlow(db: Db) {
+  const [exists] = await db.query("select 1 from automations where name = $1", [DEMO_FLOW_NAME]);
+  if (exists) return;
+  const contacts = await db.query<{ id: number; created_at: string; tags: string[] }>(
+    `select c.id, c.created_at, coalesce(array_agg(t.name) filter (where t.name is not null), '{}') as tags
+       from contacts c left join contact_tags ct on ct.contact_id = c.id left join tags t on t.id = ct.tag_id
+      where c.email like '%@example.com' and c.source = 'funnel' group by c.id order by c.created_at`,
+  );
+  if (!contacts.length) return;
+  const [seq] = await db.query<{ id: number; name: string }>("select id, name from sequences order by id limit 1");
+
+  const trigger = { type: "form_submitted", funnel: "" };
+  const nurture = seq ? { type: "start_sequence", sequence_id: seq.id } : { type: "add_tag", tag: "nurture" };
+  const nodes = [
+    { id: "t", kind: "trigger", x: 0, y: 140, data: trigger },
+    { id: "tag", kind: "action", x: 330, y: 140, data: { type: "add_tag", tag: "new-lead" } },
+    { id: "fit", kind: "condition", x: 660, y: 140, data: { type: "has_tag", tag: "career-change" } },
+    { id: "nurture", kind: "action", x: 990, y: 0, data: nurture },
+    { id: "ping", kind: "action", x: 990, y: 300, data: { type: "notify", message: "{{first_name}} opted in but isn't a career changer — take a look." } },
+    { id: "wait", kind: "action", x: 1320, y: 0, data: { type: "wait", hours: 48 } },
+    { id: "hot", kind: "condition", x: 1650, y: 0, data: { type: "has_tag", tag: "hot-lead" } },
+    { id: "call", kind: "action", x: 1980, y: -120, data: { type: "move_stage", stage: "Discovery call" } },
+    { id: "alert", kind: "action", x: 2310, y: -120, data: { type: "notify", message: "{{first_name}} is warm — book a discovery call." } },
+    { id: "nudge", kind: "action", x: 1980, y: 160, data: { type: "send_email", subject: "Quick question, {{first_name}}", body: "Hi {{first_name}},\n\nWhat's the one thing holding you back from changing careers this year? Just hit reply — I read every answer." } },
+  ];
+  const link = (source: string, target: string, handle = "out") => ({ id: `e-${source}-${handle}-${target}`, source, handle, target });
+  const edges = [
+    link("t", "tag"), link("tag", "fit"), link("fit", "nurture", "yes"), link("fit", "ping", "no"),
+    link("nurture", "wait"), link("wait", "hot"), link("hot", "call", "yes"), link("call", "alert"), link("hot", "nudge", "no"),
+  ];
+  const actions = nodes.filter((n) => n.kind === "action").map((n) => n.data);
+  const [auto] = await db.query<{ id: number }>(
+    "insert into automations (name, active, run_once, trigger, actions, graph) values ($1, true, true, $2, $3, $4) returning id",
+    [DEMO_FLOW_NAME, JSON.stringify(trigger), JSON.stringify(actions), JSON.stringify({ nodes, edges })],
+  );
+
+  const now = Date.now();
+  for (const c of contacts) {
+    const t0 = new Date(c.created_at).getTime();
+    const at = (min: number) => new Date(t0 + min * 60_000).toISOString();
+    const step = (node: string, kind: string, action: string, note: string, min = 0) => ({ node, kind, action, ok: true, note, at: at(min) });
+    const log = [step("t", "trigger", "form_submitted", "started"), step("tag", "action", "add_tag", 'tagged "new-lead"')];
+    let status = "completed";
+    let cursor: string[] | null = null;
+    let nextRun: string | null = null;
+    if (!c.tags.includes("career-change")) {
+      log.push(step("fit", "condition", "has_tag", "no"), step("ping", "action", "notify", "notified you"));
+    } else {
+      log.push(step("fit", "condition", "has_tag", "yes"), step("nurture", "action", nurture.type, seq ? `enrolled in ${seq.name}` : 'tagged "nurture"'), step("wait", "action", "wait", "waiting 48h"));
+      if (now - t0 < 48 * 3600_000) {
+        status = "waiting";
+        cursor = ["hot"];
+        nextRun = at(48 * 60);
+      } else if (c.id % 3 === 0) {
+        log.push(step("hot", "condition", "has_tag", "yes", 2880), step("call", "action", "move_stage", "moved to Discovery call", 2880), step("alert", "action", "notify", "notified you", 2880));
+      } else {
+        log.push(step("hot", "condition", "has_tag", "no", 2880), step("nudge", "action", "send_email", 'queued "Quick question"', 2880));
+      }
+    }
+    await db.query(
+      `insert into automation_runs (automation_id, contact_id, status, cursor, next_run_at, log, created_at, updated_at)
+       values ($1, $2, $3, $4::jsonb, $5, $6::jsonb, $7, $7)`,
+      [auto.id, c.id, status, cursor && JSON.stringify(cursor), nextRun, JSON.stringify(log), c.created_at],
+    );
+  }
+}

@@ -167,6 +167,13 @@ create index if not exists automation_runs_auto_idx on automation_runs (automati
 
 alter table email_sends add column if not exists automation_id int references automations(id) on delete set null;
 
+-- Drag-and-drop flows: { nodes: [...], edges: [...] }. Null = older straight-line rule.
+alter table automations add column if not exists graph jsonb;
+-- Node ids still to run (set when a run pauses at a Wait). A Wait on one branch
+-- while other branches continue becomes a child run that resumes on its own.
+alter table automation_runs add column if not exists cursor jsonb;
+alter table automation_runs add column if not exists parent_run_id int references automation_runs(id) on delete cascade;
+
 -- ---------- Login ----------
 create table if not exists users (
   id            serial primary key,
