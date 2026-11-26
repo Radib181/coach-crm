@@ -101,13 +101,16 @@ export type DealCard = {
   contact_id: number;
   contact_name: string;
   email: string;
+  /** Whole days since the deal entered its current stage (only stage moves touch updated_at). */
+  days_in_stage: number;
 };
 
 export async function getPipeline() {
   const d = await db();
   const stages = await d.query<Stage>("select * from stages order by position");
   const deals = await d.query<DealCard>(
-    `select d.id, d.title, d.value_cents, d.stage_id, d.contact_id, trim(c.first_name || ' ' || c.last_name) as contact_name, c.email
+    `select d.id, d.title, d.value_cents, d.stage_id, d.contact_id, trim(c.first_name || ' ' || c.last_name) as contact_name, c.email,
+            floor(extract(epoch from now() - d.updated_at) / 86400)::int as days_in_stage
        from deals d join contacts c on c.id = d.contact_id order by d.updated_at desc`,
   );
   return { stages, deals };
