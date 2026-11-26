@@ -1,36 +1,69 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# CoachCRM
 
-## Getting Started
+A lean CRM for a coaching business: contacts, pipeline, a one-page funnel with
+lead capture, and a dashboard. Built from the PRD (phases 1–2 plus the dashboard).
 
-First, run the development server:
+## Run it
 
 ```bash
+npm install
 npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+Open http://localhost:3000. The first start creates a local Postgres database
+(PGlite, stored in `.data/`) and seeds ~60 demo contacts. Set `SEED_DEMO=false`
+in `.env.local` to start empty, or delete `.data/` to reset.
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+## What works today
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+| Area | Features |
+| --- | --- |
+| Dashboard | New leads (7d vs previous 7d), funnel opt-in rate, discovery calls, revenue this month, leads-per-day chart, lead sources, pipeline value by stage, recent activity |
+| Contacts | Search, tag filters, add contact, CSV import (dedupes by email), contact page with editable details, tags, deals, notes, unsubscribe, full activity timeline, UTM attribution |
+| Pipeline | Drag-and-drop kanban (Lead → Discovery call → Proposal sent → Client → Alumni); moving to a won stage marks the contact as a client |
+| Funnel | Editable one-page opt-in at `/f/clarity` with live preview, view/opt-in/conversion stats, honeypot spam trap, consent checkbox, UTM capture |
+| Opt-in automation | On opt-in: create/update contact → tag → open a Lead deal → the tag starts the welcome sequence → email 1 goes out within seconds |
+| Email broadcasts | Compose with live preview, merge tags (`{{first_name}}`), **bold** and links; send to everyone or a tag; test send; per-recipient delivered/opened/clicked; view exactly what each person got |
+| Sequences | Multi-step series started by a tag (funnel, import or manual). Per-step waits in hours/days, per-step stats, who's on which step and when the next email goes, "enroll people who already have the tag" |
+| Automations | Rules built as **When** (tag added/removed, funnel opt-in, deal stage change, email link clicked, contact created) → **Only if** (has/lacks tag, lifecycle, subscribed) → **Then** (add/remove tag, move deal, set lifecycle, start sequence, send email, notify me, webhook, wait). Per-run log for every contact, run-once option, loop protection, and waits that survive restarts |
+| Compliance | Unsubscribe link + mailing address in every footer, one-click unsubscribe headers (RFC 8058), unsubscribes stop sequences and drop queued mail, signed tracking/unsubscribe links (can't be forged or used as open redirects) |
 
-## Learn More
+## Email
 
-To learn more about Next.js, take a look at the following resources:
+Without keys, emails are recorded in the app and printed to the dev server
+console. To send for real, copy `.env.example` to `.env.local` and set
+`RESEND_API_KEY` and `EMAIL_FROM` (a verified Resend domain with SPF/DKIM), and
+set `APP_URL` to your public URL so tracking and unsubscribe links work.
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+A background worker (`src/lib/worker.ts`, started from `src/instrumentation.ts`)
+runs every 15 s: it resumes automations whose wait is over, advances sequences
+and sends queued email. It runs inside the Next.js server, which suits a single
+always-on server. On Vercel (serverless), call `runBackgroundPass()` from
+Trigger.dev or a cron job instead and set `EMAIL_WORKER=false`.
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+Automations fire from `logEvent()` (`src/lib/events.ts`), so any new event type
+can become a trigger by adding it to `TRIGGERS` in `src/lib/automation-types.ts`.
+Starter rules: "Hot lead: clicked an email" (on) and "New client onboarding"
+(off until you review its welcome email).
 
-## Deploy on Vercel
+## Project layout
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+- `src/lib/schema.ts` — Postgres schema (contacts, tags, deals, stages, events, funnels)
+- `src/lib/db.ts` — database connection (swap for a `pg` Pool to move to Supabase)
+- `src/lib/data.ts` — reads; `src/lib/actions.ts` — server actions (writes)
+- `src/lib/email.ts` — email provider adapter (Resend or console)
+- `src/lib/email-engine.ts` — sequences, broadcasts, rendering, tracking, send queue
+- `src/lib/automations.ts` — automation engine; `src/lib/worker.ts` — background worker
+- `src/app/(crm)/` — the CRM screens; `src/app/f/[slug]/` — the public funnel page
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+## Before going live
+
+- Switch on login. It's written but not wired in: `src/lib/auth.ts` (scrypt passwords,
+  hashed session tokens, login rate limiting) and `src/lib/auth-actions.ts` (first-run
+  owner setup, sign in/out, change password, team members). Still to do: login and
+  setup pages, call `requireUser()` in `db()` in `src/lib/data.ts` and at the top of
+  every server action except the funnel opt-in and unsubscribe, and a `src/proxy.ts`
+  redirect to `/login`.
+- Move the database to Supabase Postgres.
+- Handle Resend bounce/complaint webhooks (auto-suppress bad addresses).
+- Next phase from the PRD: Stripe and Cal.com webhooks (they add "payment received" and "call booked" triggers).

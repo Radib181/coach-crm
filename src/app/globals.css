@@ -1,26 +1,42 @@
 @import "tailwindcss";
 
+/* Warm, calm palette for a coaching brand. Light theme for v1. */
 :root {
-  --background: #ffffff;
-  --foreground: #171717;
+  --background: #f7f6f3;
+  --surface: #fcfcfb;
+  --foreground: #1c1b19;
+  --muted: #6b6962;
+  --line: #e4e2dc;
+  --brand: #2f5d50;
+  --brand-ink: #ffffff;
+  --brand-soft: #e6efe9;
+  --series-1: #2a78d6;
+  --danger: #b4372f;
 }
 
 @theme inline {
   --color-background: var(--background);
+  --color-surface: var(--surface);
   --color-foreground: var(--foreground);
+  --color-muted: var(--muted);
+  --color-line: var(--line);
+  --color-brand: var(--brand);
+  --color-brand-ink: var(--brand-ink);
+  --color-brand-soft: var(--brand-soft);
+  --color-danger: var(--danger);
   --font-sans: var(--font-geist-sans);
   --font-mono: var(--font-geist-mono);
-}
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
-  }
 }
 
 body {
   background: var(--background);
   color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+  font-family: var(--font-geist-sans), system-ui, sans-serif;
 }
+
+@utility card { @apply rounded-xl border border-line bg-surface; }
+@utility btn-primary { @apply inline-flex items-center gap-1.5 rounded-lg bg-brand px-3 py-2 text-sm font-medium text-brand-ink transition-opacity hover:opacity-90 disabled:opacity-50; }
+@utility btn-ghost { @apply inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-3 py-2 text-sm font-medium transition-colors hover:bg-background disabled:opacity-50; }
+@utility input { @apply w-full rounded-lg border border-line bg-white px-3 py-2 text-sm outline-none focus:border-brand focus:ring-2 focus:ring-brand/20; }
+@utility label { @apply mb-1 block text-xs font-medium text-muted; }
+@utility chip { @apply inline-flex items-center gap-1 rounded-full bg-brand-soft px-2 py-0.5 text-xs text-brand; }

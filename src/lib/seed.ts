@@ -1,0 +1,198 @@
+import { randomBytes } from "node:crypto";
+import type { Db } from "./db";
+
+/**
+ * Runs on every start: a signing secret for unsubscribe/click links, sender
+ * settings, and a starter welcome sequence (only if there are no sequences yet).
+ */
+export async function ensureDefaults(db: Db) {
+  await db.query("insert into settings (key, value) values ('secret', $1) on conflict do nothing", [randomBytes(32).toString("hex")]);
+  await db.query(
+    "insert into settings (key, value) values ('business_name', 'My Coaching'), ('address', ''), ('notify_email', '') on conflict do nothing",
+  );
+  await ensureStarterAutomations(db);
+  const [{ n }] = await db.query<{ n: number }>("select count(*)::int as n from sequences");
+  if (n > 0) return;
+  const [seq] = await db.query<{ id: number }>(
+    "insert into sequences (name, trigger_tag) values ('Lead magnet welcome', 'lead-magnet') returning id",
+  );
+  const steps = [
+    {
+      delay: 0,
+      subject: "Your Career Clarity Guide is here",
+      body: "Hi {{first_name}},\n\nThanks for grabbing the **Career Clarity Guide**. Set aside 30 minutes this week, work through step 1, and write down what surprised you.\n\nOver the next few days I'll send two short emails to help you put it into practice.\n\nTalk soon",
+    },
+    {
+      delay: 48,
+      subject: "The #1 mistake people make when changing careers",
+      body: "Hi {{first_name}},\n\nMost people start by browsing job listings. That's backwards: you end up choosing from what's in front of you instead of what fits you.\n\nStart with step 2 of the guide instead: list the moments in the last year when you lost track of time. Those are your clues.\n\nReply and tell me one — I read every reply.",
+    },
+    {
+      delay: 72,
+      subject: "Want a hand with your plan?",
+      body: "Hi {{first_name}},\n\nIf you've worked through the guide and want a second pair of eyes on your plan, I have a few free 20-minute discovery calls open this week.\n\nJust reply to this email and I'll send you a time.\n\nEither way, I'm cheering you on.",
+    },
+  ];
+  for (const [i, s] of steps.entries()) {
+    await db.query("insert into sequence_steps (sequence_id, position, delay_hours, subject, body) values ($1,$2,$3,$4,$5)", [
+      seq.id,
+      i,
+      s.delay,
+      s.subject,
+      s.body,
+    ]);
+  }
+}
+
+/**
+ * Two starter rules, created once. "Hot lead" is on; "New client" starts off
+ * so nothing emails real clients until you've read it and switched it on.
+ */
+async function ensureStarterAutomations(db: Db) {
+  const [{ n }] = await db.query<{ n: number }>("select count(*)::int as n from automations");
+  if (n > 0) return;
+  const rules = [
+    {
+      name: "Hot lead: clicked an email",
+      active: true,
+      trigger: { type: "email_clicked" },
+      conditions: [{ type: "lifecycle_is", lifecycle: "lead" }],
+      actions: [
+        { type: "add_tag", tag: "hot-lead" },
+        { type: "notify", message: "{{first_name}} just clicked a link in your email. Good moment to reach out." },
+      ],
+    },
+    {
+      name: "New client onboarding",
+      active: false,
+      trigger: { type: "stage_changed", stage: "Client" },
+      conditions: [],
+      actions: [
+        { type: "set_lifecycle", lifecycle: "client" },
+        { type: "add_tag", tag: "client" },
+        { type: "remove_tag", tag: "hot-lead" },
+        {
+          type: "send_email",
+          subject: "Welcome aboard, {{first_name}}!",
+          body: "Hi {{first_name}},\n\nI'm so glad we're working together. Before our first session, take 10 minutes to write down the **one thing** you most want to change in the next 90 days.\n\nSee you soon",
+        },
+        { type: "wait", hours: 72 },
+        { type: "notify", message: "Check in with {{first_name}}: three days since they became a client." },
+      ],
+    },
+  ];
+  for (const r of rules) {
+    await db.query("insert into automations (name, active, trigger, conditions, actions) values ($1,$2,$3,$4,$5)", [
+      r.name,
+      r.active,
+      JSON.stringify(r.trigger),
+      JSON.stringify(r.conditions),
+      JSON.stringify(r.actions),
+    ]);
+  }
+}
+
+export const DEFAULT_STAGES = [
+  { name: "Lead", won: false },
+  { name: "Discovery call", won: false },
+  { name: "Proposal sent", won: false },
+  { name: "Client", won: true },
+  { name: "Alumni", won: true },
+];
+
+const FIRST = ["Maya", "Jordan", "Priya", "Sam", "Elena", "Omar", "Grace", "Leo", "Aisha", "Noah", "Hana", "Lucas", "Zoe", "Ravi", "Chloe", "Daniel", "Amara", "Ben", "Ines", "Kai"];
+const LAST = ["Patel", "Nguyen", "Garcia", "Okafor", "Rossi", "Kim", "Silva", "Cohen", "Mensah", "Lopez", "Fischer", "Ahmed", "Brown", "Tanaka", "Dubois"];
+const SOURCES = ["funnel", "funnel", "funnel", "instagram", "referral", "podcast"];
+const TAGS = ["lead-magnet", "webinar", "vip", "newsletter", "career-change", "leadership"];
+
+// Small deterministic PRNG so the demo looks the same on every machine.
+function rng(seed: number) {
+  return () => {
+    seed = (seed * 1664525 + 1013904223) % 4294967296;
+    return seed / 4294967296;
+  };
+}
+
+/** Seeds pipeline stages, one funnel and ~60 demo contacts. Skip with SEED_DEMO=false. */
+export async function seedDemoData(db: Db) {
+  for (const [i, s] of DEFAULT_STAGES.entries()) {
+    await db.query("insert into stages (name, position, is_won) values ($1,$2,$3) on conflict do nothing", [s.name, i, s.won]);
+  }
+  for (const t of TAGS) await db.query("insert into tags (name) values ($1) on conflict do nothing", [t]);
+
+  await db.query(
+    `insert into funnels (slug, name, headline, subheadline, bullets, cta_label, tag, thank_you, booking_url)
+     values ($1,$2,$3,$4,$5,$6,$7,$8,$9) on conflict do nothing`,
+    [
+      "clarity",
+      "Career Clarity Guide",
+      "Find work that actually fits you — in 30 days",
+      "Get my free Career Clarity Guide: the 5-step framework I use with every 1:1 coaching client.",
+      "Pinpoint the strengths you undervalue\nMap three realistic next-career options\nBuild a 30-day plan you'll actually follow",
+      "Send me the free guide",
+      "lead-magnet",
+      "It's on its way to your inbox. Want to go faster? Book a free 20-minute discovery call.",
+      "",
+    ],
+  );
+  await db.query("update funnels set views = 1240 where slug = 'clarity'");
+
+  const stages = await db.query<{ id: number; name: string }>("select id, name from stages order by position");
+  const tags = await db.query<{ id: number; name: string }>("select id, name from tags");
+  const r = rng(42);
+  const pick = <T,>(a: T[]) => a[Math.floor(r() * a.length)];
+  const now = Date.now();
+
+  for (let i = 0; i < 60; i++) {
+    const first = pick(FIRST);
+    const last = pick(LAST);
+    const daysAgo = Math.floor(Math.pow(r(), 1.4) * 45);
+    const created = new Date(now - daysAgo * 864e5 - Math.floor(r() * 864e5));
+    const source = pick(SOURCES);
+    const email = `${first}.${last}${i}@example.com`.toLowerCase();
+    const [c] = await db.query<{ id: number }>(
+      `insert into contacts (email, first_name, last_name, source, consent_at, created_at, updated_at)
+       values ($1,$2,$3,$4,$5,$5,$5) returning id`,
+      [email, first, last, source, created.toISOString()],
+    );
+    await db.query("insert into events (contact_id, type, payload, occurred_at) values ($1,'contact.created',$2,$3)", [
+      c.id,
+      JSON.stringify({ source }),
+      created.toISOString(),
+    ]);
+    if (source === "funnel") {
+      await db.query("insert into events (contact_id, type, payload, occurred_at) values ($1,'form.submitted',$2,$3)", [
+        c.id,
+        JSON.stringify({ funnel: "clarity" }),
+        created.toISOString(),
+      ]);
+    }
+    const tagCount = Math.floor(r() * 3);
+    for (let t = 0; t < tagCount; t++) {
+      await db.query("insert into contact_tags values ($1,$2) on conflict do nothing", [c.id, pick(tags).id]);
+    }
+    // Funnel shape: most stay leads, fewer reach later stages.
+    const roll = r();
+    const stageIdx = roll < 0.45 ? -1 : roll < 0.7 ? 0 : roll < 0.83 ? 1 : roll < 0.91 ? 2 : roll < 0.98 ? 3 : 4;
+    if (stageIdx >= 0) {
+      const stage = stages[stageIdx];
+      const value = [0, 0, 1500, 3000, 3000][stageIdx] || pick([1500, 2500, 3000]);
+      const moved = new Date(created.getTime() + r() * (now - created.getTime()));
+      await db.query(
+        "insert into deals (contact_id, stage_id, title, value_cents, created_at, updated_at) values ($1,$2,$3,$4,$5,$6)",
+        [c.id, stage.id, pick(["1:1 Coaching — 3 months", "Group program", "VIP day"]), value * 100, created.toISOString(), moved.toISOString()],
+      );
+      if (stageIdx >= 1) {
+        await db.query("insert into events (contact_id, type, payload, occurred_at) values ($1,'call.booked','{}',$2)", [c.id, moved.toISOString()]);
+      }
+      if (stage.name === "Client" || stage.name === "Alumni") {
+        await db.query("update contacts set lifecycle = 'client' where id = $1", [c.id]);
+        await db.query("insert into events (contact_id, type, payload, occurred_at) values ($1,'payment.received',$2,$3)", [
+          c.id,
+          JSON.stringify({ amount_cents: value * 100 }),
+          moved.toISOString(),
+        ]);
+      }
+    }
+  }
+}
