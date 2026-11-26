@@ -22,9 +22,16 @@ const globalForDb = globalThis as unknown as { __crmDb?: Promise<Db> };
 async function connect(): Promise<Db> {
   const url = process.env.DATABASE_URL;
   if (url) {
+    // DATABASE_PORT switches port without editing the secret URL, e.g. 6543 for
+    // Supabase's transaction pooler, which suits serverless hosting.
+    const port = process.env.DATABASE_PORT;
+    const connectionString = port ? Object.assign(new URL(url), { port }).toString() : url;
     const pool = new Pool({
-      connectionString: url,
-      max: 5, // stay within Supabase's connection limits
+      connectionString,
+      // Serverless runs many small instances: keep each one's pool small and let
+      // idle connections go, so they don't pile up at Supabase's pooler.
+      max: 3,
+      idleTimeoutMillis: 10_000,
       // Supabase requires TLS. Its certificate chain isn't in Node's default
       // store, so verification is relaxed; the connection is still encrypted.
       ssl: process.env.DATABASE_SSL === "false" ? undefined : { rejectUnauthorized: false },
