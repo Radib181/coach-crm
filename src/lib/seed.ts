@@ -10,6 +10,10 @@ export async function ensureDefaults(db: Db) {
   await db.query(
     "insert into settings (key, value) values ('business_name', 'My Coaching'), ('address', ''), ('notify_email', '') on conflict do nothing",
   );
+  // Pipeline stages are required (funnel sign-ups open a deal in the first one).
+  for (const [i, s] of DEFAULT_STAGES.entries()) {
+    await db.query("insert into stages (name, position, is_won) values ($1,$2,$3) on conflict do nothing", [s.name, i, s.won]);
+  }
   await ensureStarterAutomations(db);
   const [{ n }] = await db.query<{ n: number }>("select count(*)::int as n from sequences");
   if (n > 0) return;
