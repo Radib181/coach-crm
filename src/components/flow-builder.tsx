@@ -427,7 +427,8 @@ function RunsPanel({ runs, shown, onPick, live, onLive }: { runs: FlowRun[]; sho
                 <span className="truncate font-medium">{r.name || r.email}</span>
                 <span className={`shrink-0 text-xs capitalize ${STATUS_STYLE[r.status] ?? ""}`}>{r.status === "skipped" ? "didn't match" : r.status}</span>
               </span>
-              <span className="text-xs text-muted">
+              {/* Times depend on the clock and timezone, which differ between server and browser. */}
+              <span className="text-xs text-muted" suppressHydrationWarning>
                 {timeAgo(r.created_at)}
                 {r.status === "waiting" && r.next_run_at && ` · resumes ${new Date(r.next_run_at).toLocaleString("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}`}
               </span>
