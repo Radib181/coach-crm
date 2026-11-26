@@ -3,6 +3,7 @@ import { Search } from "lucide-react";
 import { listContacts, listTags } from "@/lib/data";
 import { fullName, timeAgo } from "@/lib/format";
 import { ImportForm, NewContactForm } from "@/components/contact-forms";
+import { Avatar } from "@/components/avatar";
 
 export default async function ContactsPage({ searchParams }: PageProps<"/contacts">) {
   const sp = await searchParams;
@@ -63,8 +64,13 @@ export default async function ContactsPage({ searchParams }: PageProps<"/contact
                 {contacts.map((c) => (
                   <tr key={c.id} className="border-b border-line last:border-0 hover:bg-background">
                     <td className="px-4 py-2.5">
-                      <Link href={`/contacts/${c.id}`} className="font-medium hover:underline">{fullName(c)}</Link>
-                      <div className="text-xs text-muted">{c.email}</div>
+                      <div className="flex items-center gap-3">
+                        <Avatar id={c.id} firstName={c.first_name} email={c.email} name={fullName(c)} size="md" />
+                        <div className="min-w-0">
+                          <Link href={`/contacts/${c.id}`} className="font-medium hover:underline">{fullName(c)}</Link>
+                          <div className="text-xs text-muted">{c.email}</div>
+                        </div>
+                      </div>
                     </td>
                     <td className="px-4 py-2.5">
                       <div className="flex flex-wrap gap-1">

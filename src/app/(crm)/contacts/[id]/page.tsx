@@ -12,6 +12,7 @@ import {
   setEmailStatusAction,
 } from "@/lib/actions";
 import { EditContactForm } from "@/components/contact-forms";
+import { Avatar } from "@/components/avatar";
 
 export default async function ContactPage({ params }: PageProps<"/contacts/[id]">) {
   const id = Number((await params).id);
@@ -29,11 +30,14 @@ export default async function ContactPage({ params }: PageProps<"/contacts/[id]"
       </Link>
 
       <header className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-semibold">{fullName(c)}</h1>
-          <p className="text-sm text-muted">
-            {c.email} · <span className="capitalize">{c.lifecycle}</span> · from {c.source} · added {timeAgo(c.created_at)}
-          </p>
+        <div className="flex items-center gap-4">
+          <Avatar id={c.id} firstName={c.first_name} email={c.email} name={fullName(c)} size="lg" />
+          <div>
+            <h1 className="text-2xl font-semibold">{fullName(c)}</h1>
+            <p className="text-sm text-muted">
+              {c.email} · <span className="capitalize">{c.lifecycle}</span> · from {c.source} · added {timeAgo(c.created_at)}
+            </p>
+          </div>
         </div>
         <div className="flex gap-2">
           <form action={setEmailStatusAction.bind(null, c.id, subscribed ? "unsubscribed" : "subscribed")}>

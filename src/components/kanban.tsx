@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useId, useOptimistic, useState, startTransition } from "react";
+import { useId, useOptimistic, startTransition } from "react";
 import {
   DndContext,
   KeyboardSensor,
@@ -14,6 +14,7 @@ import {
 } from "@dnd-kit/core";
 import { Check } from "lucide-react";
 import { moveDealAction } from "@/lib/actions";
+import { Avatar } from "@/components/avatar";
 import type { DealCard, Stage } from "@/lib/data";
 import { money } from "@/lib/format";
 
@@ -167,51 +168,6 @@ function Column({ stage, tone, total, count, children }: { stage: Stage; tone: s
   );
 }
 
-function initials(name: string) {
-  const parts = name.split(/[\s@.]+/).filter(Boolean);
-  return ((parts[0]?.[0] ?? "") + (parts[1]?.[0] ?? "")).toUpperCase();
-}
-
-// Demo contacts (@example.com) get a stock portrait matched to their first name,
-// so the demo board looks lived-in. Real contacts always show initials.
-const WOMEN = new Set(["maya", "priya", "elena", "grace", "aisha", "hana", "zoe", "chloe", "amara", "ines"]);
-const MEN = new Set(["omar", "leo", "noah", "lucas", "ravi", "daniel", "ben"]);
-
-function demoPhoto(deal: DealCard) {
-  if (!deal.email.endsWith("@example.com")) return null;
-  const first = deal.contact_name.split(" ")[0]?.toLowerCase() ?? "";
-  // Names that suit anyone (Jordan, Sam, Kai) alternate by contact.
-  const set = WOMEN.has(first) ? "women" : MEN.has(first) ? "men" : deal.contact_id % 2 ? "women" : "men";
-  if (!WOMEN.has(first) && !MEN.has(first) && !["jordan", "sam", "kai"].includes(first)) return null;
-  return `https://randomuser.me/api/portraits/${set}/${(deal.contact_id * 37) % 100}.jpg`;
-}
-
-function Avatar({ deal, name }: { deal: DealCard; name: string }) {
-  const [failed, setFailed] = useState(false);
-  const photo = demoPhoto(deal);
-  if (photo && !failed) {
-    return (
-      // A plain img: these are tiny external demo photos, not worth the image optimizer.
-      // eslint-disable-next-line @next/next/no-img-element
-      <img
-        src={photo}
-        alt=""
-        width={28}
-        height={28}
-        loading="lazy"
-        draggable={false}
-        onError={() => setFailed(true)}
-        className="size-7 shrink-0 rounded-full bg-[#ecebe6] object-cover ring-1 ring-black/5"
-      />
-    );
-  }
-  return (
-    <span className="grid size-7 shrink-0 place-items-center rounded-full bg-[#ecebe6] text-[10px] font-medium text-muted" aria-hidden>
-      {initials(name)}
-    </span>
-  );
-}
-
 function Card({ deal, won }: { deal: DealCard; won: boolean }) {
   const { attributes, listeners, setNodeRef, transform, isDragging } = useDraggable({ id: deal.id });
   const name = deal.contact_name || deal.email;
@@ -229,7 +185,7 @@ function Card({ deal, won }: { deal: DealCard; won: boolean }) {
       }`}
     >
       <div className="flex items-center gap-2">
-        <Avatar deal={deal} name={name} />
+        <Avatar id={deal.contact_id} firstName={deal.contact_name} email={deal.email} name={name} />
         <Link
           href={`/contacts/${deal.contact_id}`}
           className="min-w-0 flex-1 truncate text-sm font-medium hover:underline"
